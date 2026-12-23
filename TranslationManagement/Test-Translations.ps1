@@ -39,6 +39,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:issueCount = 0
+$guideUrl = 'https://github.com/NAV-Vision/NVTools/blob/main/Guides/Setup/Repo/RequireTranslations.md#troubleshooting'
 
 function Split-List([string[]] $Values) {
     # 'pwsh -File' passes 'da-DK,de-DE' as one string.
@@ -66,9 +67,22 @@ function Write-Issue([string] $Message) {
     }
 }
 
-function Add-Issue([string] $File, [string] $Message) {
+function Format-Issue([string] $Problem, [string] $Fix, [string] $Where, [string] $Id) {
+    # The problem is on the first line, as that is the line GitHub highlights.
+    $lines = @($Problem)
+    if ($Where) {
+        # Object names can contain ' - ' too, so only split where a new element starts.
+        $elements = 'Action|Change|Control|EnumValue|Field|Key|Method|NamedType|Property|ReportColumn|ReportDataItem|ReportLabel|View'
+        $lines += "  Where: $($Where -creplace " - (?=($elements) )", ' > ')"
+    }
+    $lines += "  Fix:   $Fix"
+    if ($Id) { $lines += "  Id:    $Id" }
+    return $lines -join "`n"
+}
+
+function Add-Issue([string] $Problem, [string] $Fix) {
     $script:issueCount++
-    Write-Issue "${File}: $Message"
+    Write-Issue (Format-Issue $Problem $Fix)
 }
 
 function Test-NabTag([string] $Text) {
@@ -76,6 +90,7 @@ function Test-NabTag([string] $Text) {
 }
 
 function Read-Xliff([string] $Path) {
+    $fileName = Split-Path $Path -Leaf
     $xml = New-Object System.Xml.XmlDocument
     # Without this, a source or target that consists of spaces only is read as empty.
     $xml.PreserveWhitespace = $true
@@ -118,8 +133,16 @@ function Read-Xliff([string] $Path) {
     $nabIssues = @()
     foreach ($node in $xml.SelectNodes('//x:target', $ns)) {
         if (Test-NabTag $node.InnerText) {
-            $id = $node.SelectSingleNode('ancestor::x:trans-unit/@id', $ns).Value
-            $nabIssues += "[$id] target contains a NAB tag: '$($node.InnerText)'"
+            $unitNode = $node.SelectSingleNode('ancestor::x:trans-unit', $ns)
+            $generatorNote = $unitNode.SelectSingleNode("x:note[@from='Xliff Generator']", $ns)
+            $where = ''
+            if ($generatorNote) { $where = $generatorNote.InnerText }
+            $fix = "Check the translation and remove the tag in $fileName"
+            $firstTarget = $unitNode.SelectSingleNode('x:target', $ns)
+            if ($firstTarget -and $firstTarget.InnerText -and -not (Test-NabTag $firstTarget.InnerText)) {
+                $fix = "Delete this extra target in $fileName, the text is already translated"
+            }
+            $nabIssues += Format-Issue "NAB tag in translation: '$($node.InnerText)'" $fix $where $unitNode.GetAttribute('id')
         }
     }
 
@@ -139,57 +162,81 @@ function Get-Placeholders([string] $Text) {
     return (@($found) | Sort-Object -Unique) -join ' '
 }
 
-function Get-UnitIssue($Generated, $Translated) {
-    if ($Translated.Source -cne $Generated.Source) {
-        return "source differs from g.xlf, which now says '$($Generated.Source)'"
+# Returns the problem and how to fix it, or nothing when the translation is fine.
+function Get-UnitIssue($Generated, $Translated, [string] $Language, [string] $FileName) {
+    $source = $Generated.Source
+    if ($Translated.Source -cne $source) {
+        return @{
+            Problem = "Source text has changed from '$($Translated.Source)' to '$source'"
+            Fix     = "Update both source and target in $FileName"
+        }
     }
     $target = $Translated.Target
-    if ($null -eq $target) { return 'target is missing' }
+    if ($null -eq $target) {
+        return @{ Problem = "Missing $Language translation: '$source'"; Fix = "Add a target to the trans-unit in $FileName" }
+    }
     if (Test-NabTag $target) { return $null } # Already reported for the file
     if ($Translated.State -eq 'new' -or $Translated.State -like 'needs-*') {
-        return "target state is '$($Translated.State)'"
+        return @{
+            Problem = "Translation has the state '$($Translated.State)': '$source'"
+            Fix     = "Check the translation and remove the state from the target in $FileName"
+        }
     }
-    if ($Generated.Source.Trim() -eq '') { return $null }
-    if ($target.Trim() -eq '') { return 'target is empty' }
+    if ($source.Trim() -eq '') { return $null }
+    if ($target.Trim() -eq '') {
+        return @{ Problem = "Empty $Language translation: '$source'"; Fix = "Write the translation in the target in $FileName" }
+    }
 
-    $expected = Get-Placeholders $Generated.Source
+    $expected = Get-Placeholders $source
     $actual = Get-Placeholders $target
     if ($expected -cne $actual) {
-        return "placeholders differ: source has '$expected', target has '$actual'"
+        return @{
+            Problem = "Placeholders differ: source '$source' has '$expected', target '$target' has '$actual'"
+            Fix     = "Use the same placeholders in the target in $FileName"
+        }
     }
     if ($Generated.Note -match 'Property (OptionCaption|PromotedActionCategories)$') {
-        $expectedCount = $Generated.Source.Split(',').Count
+        $expectedCount = $source.Split(',').Count
         $actualCount = $target.Split(',').Count
         if ($expectedCount -ne $actualCount) {
-            return "source has $expectedCount options, target has ${actualCount}: '$target'"
+            return @{
+                Problem = "Number of options differs: source '$source' has $expectedCount, target '$target' has $actualCount"
+                Fix     = "Use $expectedCount options, separated by commas, in the target in $FileName"
+            }
         }
     }
     if ($Generated.MaxWidth -and $target.Length -gt [int] $Generated.MaxWidth) {
-        return "target is $($target.Length) characters, maxwidth is $($Generated.MaxWidth)"
+        return @{
+            Problem = "Translation is too long: '$target' is $($target.Length) characters, the maximum is $($Generated.MaxWidth)"
+            Fix     = "Shorten the target in $FileName"
+        }
     }
     return $null
 }
 
-function Get-LanguageFileIssues($Generated, $Translated) {
+function Get-LanguageFileIssues($Generated, $Translated, [string] $FileName) {
     $issues = New-Object System.Collections.Generic.List[string]
+    $language = $Translated.Language
 
-    foreach ($id in $Translated.Duplicates) { $issues.Add("[$id] id occurs more than once") }
+    foreach ($id in $Translated.Duplicates) {
+        $issues.Add((Format-Issue 'Text is in the translation file more than once' "Keep one trans-unit with this id in $FileName" $Translated.Units[$id].Note $id))
+    }
 
     foreach ($id in $Generated.Units.Keys) {
         $unit = $Generated.Units[$id]
         if (-not $unit.Translate) { continue }
-        $where = "[$id] $($unit.Note)"
         if (-not $Translated.Units.Contains($id)) {
-            $issues.Add("$where - not translated, source '$($unit.Source)'")
+            $issues.Add((Format-Issue "Missing $language translation: '$($unit.Source)'" "Add a trans-unit with a $language target to $FileName" $unit.Note $id))
             continue
         }
-        $problem = Get-UnitIssue $unit $Translated.Units[$id]
-        if ($problem) { $issues.Add("$where - $problem") }
+        $issue = Get-UnitIssue $unit $Translated.Units[$id] $language $FileName
+        if ($issue) { $issues.Add((Format-Issue $issue.Problem $issue.Fix $unit.Note $id)) }
     }
 
     foreach ($id in $Translated.Units.Keys) {
         if (-not $Generated.Units.Contains($id)) {
-            $issues.Add("[$id] is no longer in g.xlf and must be removed")
+            $unit = $Translated.Units[$id]
+            $issues.Add((Format-Issue "Text no longer exists in the app: '$($unit.Source)'" "Remove the trans-unit from $FileName" $unit.Note $id))
         }
     }
 
@@ -198,7 +245,7 @@ function Get-LanguageFileIssues($Generated, $Translated) {
 
 function Write-FileIssues([string] $Name, [string[]] $Issues) {
     $script:issueCount += $Issues.Count
-    $Issues | Select-Object -First $MaxIssuesPerFile | ForEach-Object { Write-Issue "${Name}: $_" }
+    $Issues | Select-Object -First $MaxIssuesPerFile | ForEach-Object { Write-Issue $_ }
     if ($Issues.Count -gt $MaxIssuesPerFile) {
         Write-Issue "${Name}: $($Issues.Count - $MaxIssuesPerFile) more issues not listed"
     }
@@ -232,15 +279,19 @@ function Test-App([string] $AppFolder) {
     $generatedFile = $generatedFiles | Where-Object { $_.Name -eq $expectedName } | Select-Object -First 1
     if (-not $generatedFile -and $generatedFiles.Count -eq 1) { $generatedFile = $generatedFiles[0] }
 
+    # AL-Go runs in strict mode, where reading a missing property throws.
+    $features = @()
+    if ($appJson.PSObject.Properties['features']) { $features = @($appJson.features) }
+
     $generated = $null
     if ($isExcluded) {
         Write-Host "'$($appJson.name)' is excluded, only NAB tags are checked."
     }
-    elseif (@($appJson.features) -notcontains 'TranslationFile') {
-        Add-Issue $appJson.name "'TranslationFile' is missing in features in app.json"
+    elseif ($features -notcontains 'TranslationFile') {
+        Add-Issue "'TranslationFile' is missing in $($appJson.name)" "Add `"features`": [ `"TranslationFile`" ] to app.json"
     }
     elseif (-not $generatedFile) {
-        Add-Issue $appJson.name "Could not find '$expectedName' in Translations. Compile the app first."
+        Add-Issue "Could not find '$expectedName' in the Translations folder" 'Compile the app and run the check again'
     }
     else {
         $generated = Read-Xliff $generatedFile.FullName
@@ -252,14 +303,14 @@ function Test-App([string] $AppFolder) {
             $translated = Read-Xliff $file.FullName
         }
         catch {
-            Add-Issue $file.Name "could not be read: $($_.Exception.Message)"
+            Add-Issue "$($file.Name) could not be read: $($_.Exception.Message)" 'Correct the file, so it is valid XLIFF 1.2'
             continue
         }
         $fileIssues = @($translated.NabIssues)
         if ($generated) {
             if ($translated.Original -eq $generated.Original) {
                 $checkedLanguages += $translated.Language
-                $fileIssues += @(Get-LanguageFileIssues $generated $translated)
+                $fileIssues += @(Get-LanguageFileIssues $generated $translated $file.Name)
             }
             else {
                 Write-Host "$($file.Name): only NAB tags are checked, it translates '$($translated.Original)'"
@@ -271,7 +322,7 @@ function Test-App([string] $AppFolder) {
     if ($generated) {
         foreach ($language in $RequiredLanguages) {
             if ($checkedLanguages -notcontains $language) {
-                Add-Issue $appJson.name "No translation file for required language $language"
+                Add-Issue "$($appJson.name) has no $language translation file" "Add a translation file with target-language `"$language`" to the Translations folder"
             }
         }
     }
@@ -286,8 +337,22 @@ else { throw 'Specify AppFolder or WorkspaceFile.' }
 if ($appFolders.Count -eq 0) { throw "No app folders in $WorkspaceFile" }
 
 # All apps are checked before failing, so that every issue is listed.
-foreach ($folder in $appFolders) { Test-App $folder }
+$failedApps = @()
+foreach ($folder in $appFolders) {
+    $countBefore = $script:issueCount
+    Test-App $folder
+    if ($script:issueCount -gt $countBefore) {
+        $failedApps += (Get-Content -LiteralPath (Join-Path $folder 'app.json') -Raw -Encoding UTF8 | ConvertFrom-Json).name
+    }
+}
 
-$summary = "$($script:issueCount) translation issue(s) in $($appFolders.Count) app(s)"
+if ($script:issueCount -eq 0) {
+    $summary = "No translation issues in $($appFolders.Count) app(s)"
+}
+else {
+    $noun = 'issues'
+    if ($script:issueCount -eq 1) { $noun = 'issue' }
+    $summary = "$($script:issueCount) translation $noun in $($failedApps -join ', '). See the list above. Guide: $guideUrl"
+}
 Write-Host $summary
 if ($script:issueCount -gt 0 -and -not $WarningOnly) { throw $summary }
