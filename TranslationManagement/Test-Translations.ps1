@@ -3,7 +3,7 @@
     Checks that the XLIFF translations of AL apps are complete and in sync with the generated g.xlf.
 
 .DESCRIPTION
-    Only the result is checked, not how it was produced (NAB AL Tools, an AI agent or by hand).
+    Only the result is checked, not how it was produced (An AI agent or by hand).
     Compile the app first, so that Translations/<AppName>.g.xlf is up to date.
 
     Every language file in Translations is checked, and each required language must have a file.
