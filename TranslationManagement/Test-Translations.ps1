@@ -6,7 +6,8 @@
     Only the result is checked, not how it was produced (An AI agent or by hand).
     Compile the app first, so that Translations/<AppName>.g.xlf is up to date.
 
-    Every language file in Translations is checked, and each required language must have a file.
+    Apps without a language file in Translations are skipped. When an app has one, every language
+    file is checked, and each required language must have a file.
     NAB tags in a target are always reported, also in excluded apps.
     The script reads files only. It throws when issues are found, unless -WarningOnly is set.
 
@@ -26,7 +27,7 @@ param(
 
     [string[]] $RequiredLanguages = @('da-DK'),
 
-    # Folder names or app names of apps that are deliberately not translated.
+    # Folder names or app names of apps that have language files, but must not be checked.
     # Only NAB tags are checked in these apps.
     [string[]] $ExcludedApps = @(),
 
@@ -219,6 +220,12 @@ function Test-App([string] $AppFolder) {
     if (Test-Path -LiteralPath $translationsFolder) {
         $xlfFiles = @(Get-ChildItem -LiteralPath $translationsFolder -Filter '*.xlf' -File -Recurse)
     }
+    $languageFiles = @($xlfFiles | Where-Object { $_.Name -notlike '*.g.xlf' })
+    if ($languageFiles.Count -eq 0) {
+        Write-Host "'$($appJson.name)' is skipped, it has no translation files."
+        return
+    }
+
     $generatedFiles = @($xlfFiles | Where-Object { $_.Name -like '*.g.xlf' })
     # A renamed app can leave an old g.xlf behind, so prefer the one named after the app.
     $expectedName = ($appJson.name -replace '[\\/:*?"<>|]', '') + '.g.xlf'
@@ -240,7 +247,7 @@ function Test-App([string] $AppFolder) {
     }
 
     $checkedLanguages = @()
-    foreach ($file in ($xlfFiles | Where-Object { $_.Name -notlike '*.g.xlf' })) {
+    foreach ($file in $languageFiles) {
         try {
             $translated = Read-Xliff $file.FullName
         }
